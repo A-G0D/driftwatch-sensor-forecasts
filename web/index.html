@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="UTF-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Driftwatch · Sensor investigation</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/style.css" />
+  <script defer src="/app.js"></script>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg
+          width="32"
+          height="32"
+          viewBox="0 0 32 32"
+          fill="none"
+          aria-hidden="true"
+        >
+          <rect width="32" height="32" rx="9" fill="#2959df" />
+          <path
+            d="M4 17h5l3-9 5 16 4-12 2 5h5"
+            stroke="white"
+            stroke-width="2.4"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          /></svg
+        >Driftwatch
+      </div>
+      <nav aria-label="Analysis">
+        <button class="on" data-tab="investigate">Investigate</button
+        ><button data-tab="forecast">Forecast</button
+        ><button data-tab="evaluation">Evaluation</button>
+      </nav>
+      <div class="actions">
+        <button id="import"><span data-icon="up"></span>Import CSV</button
+        ><button class="primary" id="export" disabled>
+          <span data-icon="down"></span>Export run
+        </button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="intro">
+      <div>
+        <div class="row">
+          <h1 id="title">Sensor analysis</h1>
+          <span id="badge"></span>
+        </div>
+        <p id="subtitle">Reading hourly measurements…</p>
+      </div>
+      <div class="actions">
+        <select id="sample" aria-label="Example dataset">
+          <option value="pump">Pump station</option>
+          <option value="drift">Drift &amp; flatline</option>
+          <option value="beijing">Beijing air quality</option>
+        </select>
+        <button id="setup">
+          <span data-icon="sliders"></span>Run settings
+        </button>
+      </div>
+    </section>
+    <div role="status" id="notice" hidden></div>
+    <section id="results" hidden>
+      <div class="panel metrics" id="metrics"></div>
+      <div id="investigate">
+        <div class="split">
+          <section class="panel plot">
+            <div class="row spread">
+              <div class="row">
+                <h2>Signal trace</h2>
+                <select id="sensor" aria-label="Sensor"></select>
+              </div>
+              <div id="ranges" class="switch">
+                <button data-range="48">48 steps</button
+                ><button data-range="120">120</button
+                ><button data-range="0" class="on">All</button>
+              </div>
+            </div>
+            <div class="legend">
+              <span><i></i>Observed</span><span><i class="ridge"></i>Ridge</span
+              ><span><i class="band"></i><b id="interval"></b> interval</span
+              ><span><i class="dot"></i>Flagged sensor</span>
+            </div>
+            <canvas
+              id="trace"
+              height="244"
+              tabindex="0"
+              aria-label="Observed and predicted signal. Use arrow keys to inspect time steps."
+            ></canvas>
+            <div class="row spread heatheading">
+              <h3>Residuals by sensor</h3>
+              <div class="key">Low <i></i> High</div>
+            </div>
+            <canvas
+              id="heat"
+              aria-label="Signed residual scores. Select a row to inspect that sensor."
+            ></canvas>
+            <div class="row spread hint">
+              <span>Click to inspect · Drag to zoom · ← → step</span
+              ><button class="link" id="reset">Reset view</button>
+            </div>
+            <div class="note window">
+              <div class="row spread">
+                <span id="extent"></span
+                ><button id="quality" class="link"></button>
+              </div>
+              <input
+                id="pan"
+                min="0"
+                type="range"
+                aria-label="Pan visible window"
+                hidden
+              />
+            </div>
+          </section>
+          <aside class="panel detail">
+            <div class="row spread">
+              <h2>Point inspector</h2>
+              <div class="row arrows">
+                <button id="prev" aria-label="Previous point">‹</button
+                ><button id="next" aria-label="Next point">›</button>
+              </div>
+            </div>
+            <div id="inspector"></div>
+          </aside>
+        </div>
+        <section class="panel box">
+          <div class="row spread">
+            <h2>Flagged timestamps <small id="flagcount"></small></h2>
+            <select id="sort" aria-label="Sort flagged timestamps">
+              <option value="score">Highest score</option>
+              <option value="time">Earliest first</option>
+              <option value="new">Latest first</option>
+            </select>
+          </div>
+          <div id="events" class="scroll"></div>
+        </section>
+      </div>
+      <div id="forecast" hidden class="panel box">
+        <div class="row spread">
+          <h2>Forward forecast</h2>
+          <select id="forwardSensor" aria-label="Forecast sensor"></select>
+        </div>
+        <p id="futureCaption"></p>
+        <div class="legend">
+          <span><i></i>Observed</span><span><i class="ridge"></i>Ridge</span
+          ><span><i class="band"></i>Prediction interval</span>
+        </div>
+        <canvas
+          id="outlook"
+          height="278"
+          aria-label="Last observed steps and forecasts"
+        ></canvas>
+        <div id="futureTable" class="scroll"></div>
+      </div>
+      <div id="evaluation" hidden></div>
+      <footer id="foot"></footer>
+    </section>
+  </main>
+  <dialog id="config">
+    <form id="settings">
+      <div class="row spread">
+        <h2 id="modalTitle">Run settings</h2>
+        <button type="button" class="link close" aria-label="Close">×</button>
+      </div>
+      <section id="upload" hidden>
+        <p>
+          UTF-8 CSV up to 3 MiB. Start with ISO timestamps, then 1–12 numeric
+          sensors. An optional final <code>label</code> column takes 0 or 1. Use
+          blanks for missing values.
+        </p>
+        <input type="file" id="file" accept=".csv,text/csv" /><a
+          href="/pump.csv"
+          download
+          >Download example CSV</a
+        >
+      </section>
+      <div class="fields">
+        <label
+          >Horizon in steps<input
+            name="horizon"
+            type="number"
+            value="6"
+            min="1"
+            max="24"
+            required
+        /></label>
+        <label
+          >Season in steps<input
+            name="season"
+            type="number"
+            value="24"
+            min="2"
+            max="672"
+            required
+        /></label>
+        <label
+          >Grid in seconds<input
+            name="cadence"
+            type="number"
+            value="0"
+            min="0"
+            max="604800"
+            required
+        /></label>
+        <label
+          >Flag threshold (|z|)<input
+            name="threshold"
+            type="number"
+            value="4"
+            min="2"
+            max="10"
+            required
+        /></label>
+        <label
+          >Interval level<select name="level">
+            <option>80</option>
+            <option selected>90</option>
+            <option>95</option>
+          </select></label
+        >
+      </div>
+      <p>
+        Set grid to 0 for automatic detection. Use at least 240 grid steps. The
+        forecast horizon cannot exceed the season. All analysis runs on your
+        local server.
+      </p>
+      <p id="formerror" role="alert" hidden></p>
+      <div class="actions">
+        <button class="close" type="button">Cancel</button
+        ><button id="submit" class="primary">Run analysis</button>
+      </div>
+    </form>
+  </dialog>
+</html>
