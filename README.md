@@ -39,13 +39,27 @@ The two rows illustrate the schema. Use [the complete synthetic CSV](data/pump.c
 
 ## What is evaluated
 
-For N regular ticks, use zero-based indices A = floor(0.60N), B = floor(0.75N). For a lead h, fit on targets before A, calibrate on [A+h−1, B), then test on [B+h−1, N). This skips h−1 targets at each boundary. The first calibration origin is A−1 and the first test origin is B−1. The displayed test uses h = H. Origins advance one tick at a time and can use earlier observed test readings as they arrive. Coefficients, scaling, interval widths and score calibration stay frozen. Future forecasts use the same training prefix with separate fits for each lead, all issued at N−1.
+For N regular ticks, use zero-based indices A = floor(0.60N), B = floor(0.75N). For a lead h, fit on targets before A, calibrate on [A+h−1, B), then test on [B+h−1, N). This skips h−1 targets at each boundary. The first calibration origin is A−1 and the first test origin is B−1. The displayed test uses h = H. Origins advance one tick at a time and can use earlier observed test readings as they arrive. Coefficients, scaling and anomaly reference statistics stay frozen. Interval widths update as errors become observable. Future forecasts use the same training prefix with separate fits for each lead, all issued at N−1.
 
 For target t the origin is t−h. Persistence takes the latest available value at the origin. Seasonal persistence takes the latest available value at t−S. The horizon H is 1–24 and cannot exceed the season S of 2–672 ticks. The direct ridge regression uses all channels at origin, one and two ticks earlier, and t−S, plus sine and cosine of the first two seasonal harmonics at t. Each output has its own training-only feature means and scales, centered target, unpenalized intercept and fixed L2 penalty 10 on the sum-of-squares objective. Training starts once every lag has history. There are no pretrained weights or test-based model selection. All models use the same observed targets for MAE and RMSE.
 
-For each sensor and lead the symmetric interval radius is the absolute calibration error at one-based sorted rank ceil((m+1) × level/100), with m observed calibration errors. Measured coverage is the fraction of observed test targets inside this band. Dependence, drift and overlapping forecast horizons preclude a general coverage guarantee. The intervals are marginal per sensor. They are neither simultaneous bounds nor physical constraints.
+### Rolling intervals
 
-Anomaly scores center each signed ridge residual on its calibration median and divide by max(1.4826 × MAD, 10⁻⁹, 10⁻⁹ × training target standard deviation). The largest absolute score determines the leading sensor. Any score magnitude at or above the configured threshold flags the tick. Scores indicate where observations diverge from forecasts. They cannot establish root cause. Near-constant calibration residuals can produce extreme scores, and more sensors give more opportunities for false alerts. Detection is pointwise on labeled test ticks with at least one observed sensor. No event extension or post hoc adjustment is used. Undefined precision or recall displays as a dash.
+For each sensor and lead compute a fixed radius from the absolute calibration errors at one-based sorted rank ceil((m+1) × level/100), with m observed errors. At each origin compute that same statistic on at most the 100 most recent observed errors for this sensor and lead, starting with the first eligible calibration target and ending **at the origin**. This includes errors on the intervening boundary ticks once observed. An error for a target after the origin cannot enter the band. Missing targets never enter the window.
+
+The deployed radius is the average of those two radii. This blend limits overreaction to a short quiet or noisy period. The windows can overlap. It is a heuristic with no coverage guarantee under dependence or distribution shift. Bands are symmetric and marginal per sensor. Long stretches of faults can expand them. The forecast tab uses data through the last observation for every lead. The Evaluation tab compares each method on identical observed targets using coverage, mean width and mean [Winkler interval score](https://otexts.com/fpp3/toolbox.html) (width plus 2 / α times the distance outside the band, with α = 1 − level/100). A lower score is better. Compare scores within each sensor.
+
+### Fault evidence
+
+Scores center each signed ridge residual on its calibration median and divide by max(1.4826 × MAD, 10⁻⁹, 10⁻⁹ × training target standard deviation). Each observed sensor can trigger three rules.
+
+- **Residual** triggers at absolute score ≥ the selected threshold.
+- **Sustained** requires four consecutive scores of the same sign strictly above the sensor's run limit in magnitude. The limit is the greater of half the selected threshold and the largest minimum magnitude among same-sign four-tick calibration runs. This guards against repeated moderate errors already typical of that sensor.
+- **Flatline** requires four consecutive identical readings. It is disabled per sensor if that pattern ever appeared during training or calibration. Legitimate stable readings can still trigger alerts.
+
+A missing value breaks a run. Runs flag only the current tick once evidence exists, without retroactive labeling. The displayed reason prioritizes flatline, then residual, then sustained. A tick is flagged if any channel triggers. Its leading sensor has the largest absolute score among triggered channels. Signed scores still describe residuals, so a flatline can have a small score. These are clues for investigation, without evidence of physical cause. Near-constant calibration residuals can produce extreme scores. More channels and rules give more opportunities for false alerts.
+
+Evaluation compares the combined detector with the previous residual-only detector. Detection is pointwise on labeled test ticks with at least one observed sensor. Undefined precision or recall displays as a dash. The two methods share point forecasts and labels. Anomaly scores never use the changing interval width.
 
 ## Reproduce and test
 
@@ -57,7 +71,7 @@ python -m zipfile -e first.zip replay
 python report.py replay/input.csv --settings replay/settings.json --out second.zip
 ```
 
-The CLI and browser call the same engine. Use a fresh output name. A run contains input.csv, settings.json, evaluation.json with SHA-256, engine and NumPy versions, windows, quality, results and full predictions, plus long-form points.csv and future.csv and a readme. Sensor arrays follow the names field. The top sensor index is zero-based. Compare evaluation.json allowing floating-point differences across BLAS implementations. Treat imported CSV as untrusted text when opening it outside the app.
+The CLI and browser call the same engine. Use a fresh output name. A run contains input.csv, settings.json, evaluation.json with SHA-256, engine and NumPy versions, windows, quality, results and full predictions, plus long-form points.csv and future.csv and a readme. Sensor arrays follow the names field. The top sensor index is zero-based. Each test row includes the sensor rule in reason. In evaluation.json the original radius field describes the fixed reference. The low and high fields are rolling limits, width is mean rolling width and fixed contains the paired reference metrics. Compare evaluation.json allowing floating-point differences across BLAS implementations. Treat imported CSV as untrusted text when opening it outside the app.
 
 For a browser test, keep the server running. In another activated environment with Chromium on PATH, run
 
@@ -70,21 +84,28 @@ With no system Chromium, run `python -m playwright install chromium` first. The 
 
 ### Default benchmark
 
-Python 3.12 with NumPy 2.3.5, hourly grid, H = 6, S = 24, nominal 90% intervals, threshold 4. Selected results follow. Use `python benchmark.py` for all 15 channels.
+Python 3.12 with NumPy 2.3.5, hourly grid, H = 6, S = 24, nominal 90% intervals, threshold 4. The paired reference reproduces commit 77c1a7b. The same point forecasts, targets, anomaly scores and settings are used for both methods. Run `python benchmark.py` to print all 15 channels and the additional noise trials.
 
-| Example and sensor | Observed test targets | Ridge MAE | Naive MAE | Seasonal MAE | Ridge coverage |
-|---|---:|---:|---:|---:|---:|
-| Pump flow | 231 | 1.579 | 8.704 | 2.190 | 72.7% |
-| Drift flow | 231 | 1.639 | 7.324 | 2.249 | 74.0% |
-| Beijing PM2.5 | 509 | 46.023 | 36.271 | 73.456 | 91.4% |
-| Beijing temperature | 541 | 2.415 | 4.781 | 2.631 | 79.9% |
+| Example | Test n | Ridge MAE | Naive MAE | Seasonal MAE | Fixed coverage | Rolling coverage | Fixed score | Rolling score |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pump flow | 231 | 1.579 | 8.704 | 2.190 | 72.7% | 81.4% | 14.520 | 13.627 |
+| Drift flow | 231 | 1.639 | 7.324 | 2.249 | 74.0% | 82.3% | 15.637 | 14.502 |
+| Beijing PM2.5 | 509 | 46.023 | 36.271 | 73.456 | 91.4% | 90.0% | 307.423 | 283.475 |
+| Beijing temperature | 541 | 2.415 | 4.781 | 2.631 | 79.9% | 82.8% | 11.989 | 11.623 |
+| Beijing NO2 | 529 | 18.546 | 21.456 | 24.195 | 90.0% | 88.7% | 99.787 | 100.207 |
 
-| Fixture | TP | FP | FN | TN | Precision | Recall |
-|---|---:|---:|---:|---:|---:|---:|
-| Short pump faults | 10 | 8 | 0 | 213 | 55.6% | 100.0% |
-| Drift and flatline | 26 | 1 | 41 | 163 | 96.3% | 38.8% |
+Across the 15 channels weighted equally, the mean absolute gap from 90% coverage fell from 6.29 to 3.69 percentage points. Beijing alone went from 5.20 to 3.41. Improvements vary. Pump flow bands widened from 3.465 to 4.413 on average, while PM2.5 bands narrowed from 250.039 to 214.519. Persistence still wins on PM2.5 MAE. Beijing NO2 scores and coverage worsened.
 
-Persistence wins on PM2.5 here. A fixed point threshold misses much of the slow drift and flatline. Each example has only one test block. Synthetic signals and one station over one quarter cannot establish deployment performance. Repeated tuning after viewing test results makes that block exploratory. Reserve fresh later observations for a final assessment.
+| Fixture | Detector | TP | FP | FN | TN | Precision | Recall |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Short pump faults | Residual | 10 | 8 | 0 | 213 | 55.6% | 100.0% |
+| Short pump faults | Combined | 10 | 13 | 0 | 208 | 43.5% | 100.0% |
+| Drift and flatline | Residual | 26 | 1 | 41 | 163 | 96.3% | 38.8% |
+| Drift and flatline | Combined | 51 | 4 | 16 | 160 | 92.7% | 76.1% |
+
+The combined detector raised Beijing flags from 21 to 33. The dataset lacks verified fault labels, so its precision and recall remain unknown.
+
+**Scope of evidence.** We reviewed these examples while designing the rules. Their comparisons are exploratory, despite time-ordered computation. After fixing the rules, we repeated each synthetic scenario with fresh noise seeds 1000–1009, pooling detection counts and averaging per-channel absolute coverage gaps. The ten drift runs improved recall from 51.8% to 74.6% while precision dropped from 87.2% to 83.9%. The ten pump runs retained 100% recall while precision fell from 67.1% to 57.1%. Coverage gaps fell from 10.95 to 6.52 points on drift and 4.59 to 2.84 on pump. These trials vary noise only. They reuse the same fault timing and generator. Assess deployment on untouched later observations before relying on the alerts.
 
 ## Provenance and reading
 

@@ -29,7 +29,7 @@ with sync_playwright() as pw:
     loc = page.locator
     expect(loc("#title")).to_have_text("Pump station")
     expect(loc("#metrics")).to_contain_text("1.579")
-    expect(loc("#events tbody tr")).to_have_count(18)
+    expect(loc("#events tbody tr")).to_have_count(23)
     loc("#events tbody button").nth(1).click()
     expect(loc("#events tbody tr").nth(1)).to_have_class("picked")
     loc("#heat").click(position={"x": 220, "y": 30})
@@ -49,6 +49,14 @@ with sync_playwright() as pw:
     expect(loc("#futureTable tbody tr")).to_have_count(6)
     loc('[data-tab="evaluation"]').click()
     expect(loc("#evaluation")).to_contain_text("55.6%")
+    expect(loc("#evaluation")).to_contain_text("Rolling score")
+    expect(loc("#evaluation")).to_contain_text("43.5%")
+    loc("#sample").select_option("drift")
+    expect(loc("#title")).to_have_text("Drift & flatline")
+    loc("#events tr").filter(has_text="Flatline").first.click()
+    expect(loc("#inspector")).to_contain_text("Flatline")
+    loc('[data-tab="evaluation"]').click()
+    expect(loc("#evaluation")).to_contain_text("76.1%")
     loc("#sample").select_option("beijing")
     expect(loc("#title")).to_have_text("Beijing air quality")
     loc("#sensor").select_option("0")
@@ -76,7 +84,9 @@ with sync_playwright() as pw:
         report = json.loads(z.read("evaluation.json"))
         assert len(report["future"]) == 3
         assert report["settings"]["threshold"] == 5
-        assert report["detection"]["tp"] > 0
+        assert report["detection"]["tp"] > report["residual_detection"]["tp"]
+        assert b"Flatline" in z.read("points.csv")
+        assert report["metrics"][0]["width"] != report["metrics"][0]["fixed"]["width"]
         print("Browser export", report["sha256"], report["detection"])
     page.set_viewport_size({"width": 390, "height": 844})
     for tab in ("forecast", "evaluation", "investigate"):

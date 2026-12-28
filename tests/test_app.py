@@ -9,8 +9,19 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
+
 from app import Handler
-from engine import LIMIT, Invalid, Settings, evaluate, parse
+from engine import (
+    LIMIT,
+    Invalid,
+    Settings,
+    alarm_reasons,
+    evaluate,
+    interval_metrics,
+    parse,
+    rolling_radii,
+)
 from report import archive
 
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -112,6 +123,7 @@ class Backtest(unittest.TestCase):
         self.assertNotEqual(a["detection"], b["detection"])
         for x, y in zip(a["points"], b["points"]):
             self.assertEqual(x["score"], y["score"])
+            self.assertEqual(x["reason"], y["reason"])
 
     def test_observed_only(self):
         v = list(range(480))
@@ -140,9 +152,60 @@ class Backtest(unittest.TestCase):
         self.assertAlmostEqual(m["coverage"], 119 / 120)
         self.assertTrue(r["points"][-1]["flag"])
 
+    def test_recent_errors_observed_at_origin(self):
+        errors = np.arange(1.0, 106.0).reshape(-1, 1)
+        errors[2, 0] = np.nan
+        # Remove older errors only after collecting 100 valid residuals.
+        radii = rolling_radii(errors, np.array([100, 101, 104]), 90)
+        self.assertEqual(radii[:, 0].tolist(), [92, 93, 96])
+        errors[102:] = 9999
+        self.assertEqual(rolling_radii(errors, np.array([101]), 90)[0, 0], 93)
+
+    def test_delayed_updates_and_forward_bands(self):
+        # A constant fit keeps predictor changes from obscuring the delay.
+        base = evaluate(series([7] * 480))
+        changed = evaluate(series([7] * 380 + [25] * 100))
+        a, b = base["points"], changed["points"]
+        for i in range(21):
+            self.assertEqual(a[i]["high"], b[i]["high"])
+        self.assertTrue(any(p["high"] != q["high"] for p, q in zip(a[21:], b[21:])))
+        for p in changed["future"]:
+            self.assertEqual(p["low"], [-2])
+            self.assertEqual(p["high"], [16])
+        for p, q in zip(a[:15], b[:15]):
+            self.assertEqual(p["reason"], q["reason"])
+
+    def test_interval_score(self):
+        stats = interval_metrics(np.array([1, -4]), np.array([2, 3]), 90)
+        self.assertEqual(stats["coverage"], 0.5)
+        self.assertEqual(stats["width"], 5)
+        self.assertAlmostEqual(stats["interval_score"], 15)
+
+    def test_flatline_is_causal_and_resets(self):
+        y = np.array([1, 2, 3, 4, 5, 7, 7, 7, 7, np.nan, 7, 7, 7, 7])[:, None]
+        reasons, on, _ = alarm_reasons(y, np.zeros_like(y), 4, 5)
+        self.assertTrue(on[0])
+        self.assertEqual(np.flatnonzero(reasons[:, 0]).tolist(), [8, 13])
+        self.assertEqual(reasons[8, 0], "Flatline")
+        _, on, _ = alarm_reasons(y, np.zeros_like(y), 4, 9)
+        self.assertFalse(on[0])
+
+    def test_sustained_limit_uses_calibration_only(self):
+        z = np.array(
+            [-3, -3, -3, -3, 2.5, 2.5, 2.5, 2.5, np.nan, 3.1, -3.1, -3.1, -3.1, -3.1]
+        )[:, None]
+        y = np.arange(len(z))[:, None]
+        reasons, _, limit = alarm_reasons(y, z, 4, 4)
+        self.assertEqual(limit[0], 3)
+        self.assertEqual(np.flatnonzero(reasons[:, 0]).tolist(), [13])
+        self.assertEqual(reasons[13, 0], "Sustained")
+
     def test_examples(self):
         r = evaluate(PUMP)
-        self.assertEqual((r["detection"]["tp"], r["detection"]["fp"]), (10, 8))
+        self.assertEqual(
+            (r["residual_detection"]["tp"], r["residual_detection"]["fp"]), (10, 8)
+        )
+        self.assertEqual((r["detection"]["tp"], r["detection"]["fp"]), (10, 13))
         self.assertEqual(r["quality"]["empty_ticks"], 9)
         self.assertAlmostEqual(r["metrics"][0]["ridge"]["mae"], 1.578816, places=5)
         r = evaluate((DATA / "beijing.csv").read_bytes())
@@ -150,7 +213,8 @@ class Backtest(unittest.TestCase):
         self.assertEqual(r["metrics"][0]["test"], 509)
         self.assertAlmostEqual(r["metrics"][0]["naive"]["mae"], 36.27112, places=4)
         r = evaluate((DATA / "drift.csv").read_bytes())
-        self.assertEqual(r["detection"]["fn"], 41)
+        self.assertEqual(r["residual_detection"]["fn"], 41)
+        self.assertEqual(r["detection"]["fn"], 16)
 
 
 class Endpoints(unittest.TestCase):

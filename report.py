@@ -25,7 +25,7 @@ def archive(raw, result):
         w = csv.writer(out, lineterminator="\n")
         columns = ["ridge", "low", "high", "naive", "seasonal"]
         if section == "points":
-            columns += ["actual", "residual", "score", "age"]
+            columns += ["actual", "residual", "score", "age", "reason"]
         w.writerow(
             ["timestamp", "origin", "sensor", *columns, "flag_any_sensor", "label"]
         )
@@ -51,8 +51,11 @@ Compare evaluation.json, allowing small numerical differences across BLAS implem
 points.csv is rolling-origin holdout, future.csv is fixed-origin outlook. All times UTC.
 age is the number of ticks since a real sensor value at the origin.
 score is signed (residual - calibration median) / floored scaled MAD.
-flag_any_sensor applies to the tick. Empty cells are unavailable.
-Interval widths use chronological absolute errors per sensor and lead. No coverage guarantee.
+reason identifies a sensor rule (Residual, Sustained, Flatline) or is blank.
+flag_any_sensor applies to the tick. Missing targets have no score.
+evaluation.json includes fixed-reference metrics and residual-only detection.
+Interval radii average fixed calibration and the last {result["window"]} available
+absolute errors at the origin per sensor and lead. No coverage guarantee.
 For the bundled beijing.csv example only: {UCI}
 """.encode()
     buf = io.BytesIO()

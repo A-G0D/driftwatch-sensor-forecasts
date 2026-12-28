@@ -35,11 +35,13 @@ def beijing(raw):
             w.writerow([t.isoformat() + "+08:00", *(row[k] for k in fields)])
 
 
-def plant(gradual=False):
-    rng = random.Random(421 if gradual else 104)
+def plant(gradual=False, *, seed=None, directory=DATA):
+    rng = random.Random((421 if gradual else 104) if seed is None else seed)
     start = datetime(2025, 1, 1)
     drive = 0
-    with (DATA / ("drift.csv" if gradual else "pump.csv")).open("w", newline="") as out:
+    with (directory / ("drift.csv" if gradual else "pump.csv")).open(
+        "w", newline=""
+    ) as out:
         w = csv.writer(out, lineterminator="\n")
         w.writerow(
             ["timestamp", "Flow", "Pressure", "Motor temp", "Vibration", "label"]

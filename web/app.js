@@ -249,7 +249,10 @@ function render() {
     stat(
       "Flagged timestamps",
       flags.length,
-      "Any sensor · |z| ≥ " + s.threshold,
+      R.points.filter((p) => p.residual_flag).length +
+        " residual · " +
+        (flags.length - R.points.filter((p) => p.residual_flag).length) +
+        " run only",
     ) +
     stat(
       "Forecast horizon",
@@ -278,8 +281,8 @@ function inspect(i) {
   const tag =
     p.actual[j] == null
       ? "Missing"
-      : Math.abs(p.score[j]) >= R.settings.threshold
-        ? "Flagged"
+      : p.reason[j]
+        ? p.reason[j]
         : p.flag
           ? "Other sensor flagged"
           : "Within threshold";
@@ -289,7 +292,7 @@ function inspect(i) {
  <div class="row"><div><p>Predicted</p><b>${fmt(p.ridge[j])}</b></div><div><p>Residual</p><b>${signed(p.residual[j])}</b></div></div>
  <p>${R.settings.level}% interval &nbsp; ${fmt(p.low[j])} to ${fmt(p.high[j])}</p></div>
  <h3>Sensor deviations</h3><p>Ranked by absolute robust z-score</p>
- ${rank.map((k) => `<button class="rank ${k === j ? "on" : ""}" data-sensor="${k}" title="${esc(R.names[k])}"><span>${esc(R.names[k])}</span><i><em class="${p.score[k] < 0 ? "neg" : ""}" style="width:${(100 * Math.abs(p.score[k])) / Math.max(score(p), R.settings.threshold)}%"></em></i><b>${p.score[k] == null ? "—" : Math.abs(p.score[k]) > 999 ? p.score[k].toExponential(1) : p.score[k].toFixed(1)}</b></button>`).join("")}
+ ${rank.map((k) => `<button class="rank ${k === j ? "on" : ""}" data-sensor="${k}" title="${esc(R.names[k])}"><span>${esc(R.names[k])}</span><i><em class="${p.score[k] < 0 ? "neg" : ""}" style="width:${(100 * Math.abs(p.score[k])) / Math.max(...p.score.map(Math.abs), R.settings.threshold)}%"></em></i><b>${p.score[k] == null ? "—" : Math.abs(p.score[k]) > 999 ? p.score[k].toExponential(1) : p.score[k].toFixed(1)}</b></button>`).join("")}
  <div class="note">Origin &nbsp; ${pretty(p.origin)} UTC<br>${p.age[j] ? "Last reading " + p.age[j] + " steps before origin." : "Reading available at origin."}${p.label == null ? "" : "<br>Reference label &nbsp; " + (p.label ? "Anomaly" : "Normal")}</div>`;
 }
 $("inspector").onclick = (e) => {
@@ -316,11 +319,12 @@ function events(page) {
   $("events").scrollTop = 0;
 
   $("events").innerHTML = !list.length
-    ? "<p>No scores crossed the current threshold.</p>"
+    ? "<p>No flags in the test window.</p>"
     : table(
         [
           "Time (UTC)",
           "Top sensor",
+          "Rule",
           "Observed",
           "Ridge",
           "Residual",
@@ -334,6 +338,7 @@ function events(page) {
             [
               '<button class="link">' + pretty(p.time, true) + "</button>",
               esc(R.names[j]),
+              p.reason[j],
               fmt(p.actual[j]),
               fmt(p.ridge[j]),
               signed(p.residual[j]),
@@ -404,7 +409,7 @@ function evaluation() {
       ),
       ...["ridge", "naive", "seasonal"].map((k) => fmt(m[k].rmse)),
       pct(m.coverage),
-      fmt(m.radius * 2),
+      fmt(m.width),
     ]);
   });
   $("evaluation").innerHTML =
@@ -424,9 +429,39 @@ function evaluation() {
             "Naive RMSE",
             "Seasonal RMSE",
             "Coverage",
-            "Width",
+            "Mean width",
           ],
           metricRows,
+        ),
+    ) +
+    box(
+      "Interval calibration",
+      "<p>Each rolling interval averages the fixed radius and the radius from the latest " +
+        R.window +
+        " available absolute errors at issue time. Compare coverage with " +
+        s.level +
+        "%. Lower interval scores reward narrower bands and penalize misses.</p>" +
+        grid(
+          [
+            "Sensor",
+            "Fixed coverage",
+            "Rolling coverage",
+            "Fixed width",
+            "Rolling width",
+            "Fixed score",
+            "Rolling score",
+          ],
+          R.metrics.map((m, i) =>
+            row([
+              esc(R.names[i]),
+              pct(m.fixed.coverage),
+              pct(m.coverage),
+              fmt(m.fixed.width),
+              fmt(m.width),
+              fmt(m.fixed.interval_score),
+              fmt(m.interval_score),
+            ]),
+          ),
         ),
     ) +
     box(
@@ -447,10 +482,13 @@ function evaluation() {
       "Anomaly detection",
       "<p>Each signed residual is centered by its calibration median and divided by scaled median absolute deviation. Any absolute score ≥ " +
         s.threshold +
-        " flags the timestamp. A high score indicates a deviation. Physical causes require investigation.</p>" +
+        " flags a residual. Sustained flags require " +
+        R.run_length +
+        " consecutive scores of the same sign beyond the sensor’s run limit. A flatline requires the same number of identical readings on a sensor without such a run before testing. Missing readings break runs. Flags identify deviations and require investigation.</p>" +
         (d
           ? grid(
               [
+                "Detector",
                 "Precision",
                 "Recall",
                 "True positives",
@@ -458,7 +496,17 @@ function evaluation() {
                 "Missed",
                 "True negatives",
               ],
-              [row([pct(d.precision), pct(d.recall), d.tp, d.fp, d.fn, d.tn])],
+              [R.residual_detection, d].map((v, i) =>
+                row([
+                  i ? "Combined" : "Residual only",
+                  pct(v.precision),
+                  pct(v.recall),
+                  v.tp,
+                  v.fp,
+                  v.fn,
+                  v.tn,
+                ]),
+              ),
             )
           : "<p>No labels supplied. Detection precision and recall are unknown.</p>"),
     ) +
@@ -485,6 +533,8 @@ function evaluation() {
             "Calibration targets",
             "Residual median",
             "Robust scale",
+            "Run limit",
+            "Flatline check",
           ],
           R.metrics.map((m, i) =>
             row([
@@ -494,6 +544,8 @@ function evaluation() {
               m.calibration,
               fmt(m.bias),
               fmt(m.scale),
+              fmt(m.run_limit),
+              m.flatline_enabled ? "On" : "Off",
             ]),
           ),
         ) +
@@ -643,8 +695,7 @@ function trace(forward = false) {
     if (yy === null) return;
     if (dx > 15 || (obs[i - 1]?.[1] == null && obs[i + 1]?.[1] == null))
       circle(ctx, xx, yy, "#1a3456", 3);
-    if (!forward && Math.abs(data[i].score[j]) >= R.settings.threshold)
-      circle(ctx, xx, yy, "#eb5b32", 4.7);
+    if (!forward && data[i].reason[j]) circle(ctx, xx, yy, "#eb5b32", 4.7);
   });
   if (!forward) {
     const i = (hover ?? selected) - lo;
@@ -663,13 +714,7 @@ function trace(forward = false) {
     );
     circle(ctx, a, y(p.ridge[j]), "#285dea", 4);
     if (p.actual[j] != null)
-      circle(
-        ctx,
-        a,
-        y(p.actual[j]),
-        Math.abs(p.score[j]) >= R.settings.threshold ? "#eb5b32" : "#1a3456",
-        5.4,
-      );
+      circle(ctx, a, y(p.actual[j]), p.reason[j] ? "#eb5b32" : "#1a3456", 5.4);
     if (drag != null && hover != null) {
       ctx.fillStyle = "#2959df20";
       ctx.fillRect(x(drag - lo), top, a - x(drag - lo), bottom - top);

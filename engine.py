@@ -1,4 +1,4 @@
-"""Driftwatch 1.0. Direct multivariate forecasts and chronological evaluation."""
+"""Driftwatch 1.1. Direct multivariate forecasts and chronological evaluation."""
 
 import os
 
@@ -18,7 +18,9 @@ import numpy as np
 
 LIMIT = 3 * 1024**2
 MAX = 12000
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+WINDOW = 100
+RUN = 4
 UCI = "Chen, S. (2017). Beijing Multi-Site Air Quality. UCI Machine Learning Repository. https://doi.org/10.24432/C5RK5G • CC BY 4.0 https://creativecommons.org/licenses/by/4.0/ • Aotizhongxin, Jan–Mar 2016, 7 columns, timestamps combined with assumed UTC+8."
 
 
@@ -257,6 +259,81 @@ def point(time, origin, p, r, last, seasonal):
     }
 
 
+def rolling_radii(errors, origins, level):
+    """Use at most WINDOW finite errors known at each origin, inclusively.
+
+    errors and origins share a zero-based timeline. Pass only residuals
+    starting at the first eligible calibration target.
+    """
+    result = np.empty((len(origins), errors.shape[1]))
+    for j, series in enumerate(errors.T):
+        indices = np.flatnonzero(np.isfinite(series))
+        values = np.abs(series[indices])
+        counts = indices.searchsorted(origins, side="right")
+        for k, count in enumerate(counts):
+            recent = values[max(0, count - WINDOW) : count]
+            rank = math.ceil((len(recent) + 1) * level / 100)
+            result[k, j] = np.partition(recent, rank - 1)[rank - 1]
+    return result
+
+
+def interval_metrics(errors, radii, level):
+    """Mean interval score penalizes both width and misses. Lower is better."""
+    misses = np.maximum(np.abs(errors) - radii, 0)
+    return {
+        "coverage": float(np.mean(misses == 0)),
+        "width": float(np.mean(2 * radii)),
+        "interval_score": float(np.mean(2 * radii + 2 * misses / (1 - level / 100))),
+    }
+
+
+def alarm_reasons(y, z, threshold, cal_end):
+    """Detect persistence using trailing observations only. Gaps break runs."""
+
+    def streak(mask):
+        result = np.zeros_like(mask, dtype=bool)
+        result[RUN - 1 :] = np.lib.stride_tricks.sliding_window_view(
+            mask, RUN, axis=0
+        ).all(axis=-1)
+        return result
+
+    flat = streak(np.isfinite(y))
+    flat[RUN - 1 :] &= (
+        np.ptp(np.lib.stride_tricks.sliding_window_view(y, RUN, axis=0), axis=-1) == 0
+    )
+    # Skip flatline detection on channels where such runs already occur.
+    enabled = ~flat[:cal_end].any(axis=0)
+    # A persistent offset should exceed the strongest ordinary run of the
+    # same duration in calibration. NaNs break runs in either direction.
+    chunks = np.lib.stride_tricks.sliding_window_view(z[:cal_end], RUN, axis=0)
+    strength = np.maximum(chunks.min(axis=-1), -chunks.max(axis=-1))
+    limit = np.fmax.reduce(strength, axis=0, initial=threshold / 2)
+    sustained = streak(z > limit) | streak(z < -limit)
+    reasons = np.full(y.shape, None, dtype=object)
+    reasons[sustained] = "Sustained"
+    reasons[np.abs(z) >= threshold] = "Residual"
+    reasons[flat & enabled] = "Flatline"
+    return reasons, enabled, limit
+
+
+def detection_summary(points, old=False):
+    counts = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+    for p in points:
+        if p["label"] is None or p["flag"] is None:
+            continue
+        flag = p["residual_flag"] if old else p["flag"]
+        if p["label"]:
+            counts["tp" if flag else "fn"] += 1
+        else:
+            counts["fp" if flag else "tn"] += 1
+    tp, fp, fn = counts["tp"], counts["fp"], counts["fn"]
+    return {
+        **counts,
+        "precision": tp / (tp + fp) if tp + fp else None,
+        "recall": tp / (tp + fn) if tp + fn else None,
+    }
+
+
 def evaluate(raw, settings=Settings()):
     y, names, times, labels, quality = parse(raw, settings)
     n = len(y)
@@ -276,12 +353,19 @@ def evaluate(raw, settings=Settings()):
         pred, radius, center, scale, counts = direct(
             y, filled, train, end, settings, lead, names
         )
+        cal_start = train + lead - 1
+        errors = y[cal_start:] - pred[cal_start:n]
+        # Only H needs a complete backtest. Earlier leads need the final origin.
+        origins = np.arange(end - 1, n) if lead == h else np.array([n - 1])
+        rolling = rolling_radii(errors, origins - cal_start, settings.level)
+        # Give the fixed reference and recent window equal influence.
+        rolling = (rolling + radius) / 2
         future.append(
             point(
                 times[n + lead - 1],
                 times[n - 1],
                 pred[-1],
-                radius,
+                rolling[-1],
                 filled[-1],
                 filled[n + lead - 1 - s],
             )
@@ -291,6 +375,9 @@ def evaluate(raw, settings=Settings()):
         "naive": filled[test - h : n - h],
         "seasonal": filled[test - s : n - s],
     }
+    z_all = (y - pred[:n] - center) / scale
+    z_all[:cal_start] = np.nan
+    reasons, enabled, limit = alarm_reasons(y, z_all, settings.threshold, end)
     metrics = []
     for j, name in enumerate(names):
         real = y[test:, j]
@@ -311,42 +398,54 @@ def evaluate(raw, settings=Settings()):
                 "rmse": float(np.sqrt(np.mean(error**2))),
             }
             if model == "ridge":
-                stats["coverage"] = float(np.mean(abs(error) <= radius[j]))
+                stats.update(
+                    interval_metrics(
+                        error, rolling[: n - test, j][observed], settings.level
+                    )
+                )
+                stats["fixed"] = interval_metrics(error, radius[j], settings.level)
+                stats["flatline_enabled"] = bool(enabled[j])
+                stats["run_limit"] = float(limit[j])
         metrics.append(stats)
     points = []
-    tp = fp = fn = tn = 0
     for t in range(test, n):
-        p = point(times[t], times[t - h], pred[t], radius, filled[t - h], filled[t - s])
+        p = point(
+            times[t],
+            times[t - h],
+            pred[t],
+            rolling[t - test],
+            filled[t - h],
+            filled[t - s],
+        )
         residual = y[t] - pred[t]
-        z = (residual - center) / scale
+        z = z_all[t]
         available = np.isfinite(z).any()
-        top = int(np.nanargmax(abs(z))) if available else None
-        flag = bool(available and abs(z[top]) >= settings.threshold)
-        if labels[t] is not None and available:
-            if labels[t]:
-                tp, fn = tp + int(flag), fn + int(not flag)
-            else:
-                fp, tn = fp + int(flag), tn + int(not flag)
+        triggered = reasons[t].astype(bool)
+        flag = bool(triggered.any())
+        top = (
+            int(
+                np.nanargmax(
+                    np.where(triggered if flag else np.isfinite(z), np.abs(z), np.nan)
+                )
+            )
+            if available
+            else None
+        )
         p.update(
             actual=numbers(y[t]),
             residual=numbers(residual),
             score=numbers(z),
+            reason=reasons[t].tolist(),
+            residual_flag=bool(np.any(abs(z) >= settings.threshold))
+            if available
+            else None,
             top=top,
             flag=flag if available else None,
             label=labels[t],
             age=(t - h - idx[t - h]).tolist(),
         )
         points.append(p)
-    detection = None
-    if labels[0] is not None:
-        detection = {
-            "tp": tp,
-            "fp": fp,
-            "fn": fn,
-            "tn": tn,
-            "precision": tp / (tp + fp) if tp + fp else None,
-            "recall": tp / (tp + fn) if tp + fn else None,
-        }
+    labeled = labels[0] is not None
     return {
         "version": VERSION,
         "numpy": np.__version__,
@@ -355,7 +454,10 @@ def evaluate(raw, settings=Settings()):
         "quality": quality,
         "names": names,
         "metrics": metrics,
-        "detection": detection,
+        "detection": detection_summary(points) if labeled else None,
+        "residual_detection": detection_summary(points, old=True) if labeled else None,
+        "window": WINDOW,
+        "run_length": RUN,
         "windows": {
             "train": [times[0], times[train - 1]],
             "calibration": [times[train + h - 1], times[end - 1]],
