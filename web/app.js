@@ -19,17 +19,25 @@ const fmt = (x) =>
       : Number(x.toFixed(3)).toString();
 const pct = (x) => (x == null ? "—" : (x * 100).toFixed(1) + "%");
 const signed = (x) => (x == null ? "—" : (x > 0 ? "+" : "") + fmt(x));
-const pretty = (s, year = false) =>
-  new Date(s).toLocaleString("en-GB", {
-    timeZone: "UTC",
-    day: "2-digit",
-    month: "short",
-    year: year ? "numeric" : undefined,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: R.quality.seconds < 60 ? "2-digit" : undefined,
-    hourCycle: "h23",
-  });
+const dateFormats = new Map();
+function pretty(s, year = false) {
+  const key = String(year) + (R.quality.seconds < 60);
+  if (!dateFormats.has(key))
+    dateFormats.set(
+      key,
+      new Intl.DateTimeFormat("en-GB", {
+        timeZone: "UTC",
+        day: "2-digit",
+        month: "short",
+        year: year ? "numeric" : undefined,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: R.quality.seconds < 60 ? "2-digit" : undefined,
+        hourCycle: "h23",
+      }),
+    );
+  return dateFormats.get(key).format(new Date(s));
+}
 const cadence = (n) =>
   n % 86400 === 0
     ? n / 86400 + "d"
@@ -162,6 +170,7 @@ async function run(source, params = {}, file = null) {
     }
     $("interval").textContent = R.settings.level + "%";
     $("results").hidden = false;
+    events(0);
     tab("investigate");
   } catch (e) {
     $("sample").value = kind;
@@ -248,7 +257,11 @@ function render() {
       s.horizon + " steps · " + s.season + " per season",
     );
   if (active === "investigate") {
-    events();
+    // Preserve the event table and its scroll position while scrubbing.
+    $("events").querySelector(".picked")?.classList.remove("picked");
+    $("events")
+      .querySelector('[data-point="' + selected + '"]')
+      ?.classList.add("picked");
     setRange();
   }
   if (active === "forecast") forward();
@@ -286,11 +299,22 @@ $("inspector").onclick = (e) => {
     render();
   }
 };
-function events() {
+const pageSize = 50;
+function events(page) {
   const list = flags.slice();
   if ($("sort").value === "time") list.sort((a, b) => a - b);
   if ($("sort").value === "new") list.sort((a, b) => b - a);
   $("flagcount").textContent = flags.length;
+  const first = page * pageSize;
+  const last = Math.min(list.length, first + pageSize);
+  $("pagination").hidden = list.length <= pageSize;
+  $("pageLabel").textContent = first + 1 + "–" + last + " of " + list.length;
+  $("older").disabled = first === 0;
+  $("more").disabled = last === list.length;
+  $("older").onclick = () => events(page - 1);
+  $("more").onclick = () => events(page + 1);
+  $("events").scrollTop = 0;
+
   $("events").innerHTML = !list.length
     ? "<p>No scores crossed the current threshold.</p>"
     : table(
@@ -303,7 +327,7 @@ function events() {
           "Robust z",
           ...(R.detection ? ["Label"] : []),
         ],
-        list.map((i) => {
+        list.slice(first, last).map((i) => {
           const p = R.points[i],
             j = p.top;
           return row(
@@ -325,7 +349,7 @@ function events() {
         }),
       );
 }
-$("sort").onchange = events;
+$("sort").onchange = () => events(0);
 $("events").onclick = (e) => {
   const tr = e.target.closest("[data-point]");
   if (tr) {

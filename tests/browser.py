@@ -4,6 +4,7 @@ import json
 import shutil
 import sys
 import zipfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -81,6 +82,25 @@ with sync_playwright() as pw:
     for tab in ("forecast", "evaluation", "investigate"):
         loc(f'[data-tab="{tab}"]').click()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
+    # Saturate every test tick to check bounded rendering at the input limit.
+    start = datetime(2025, 1, 1)
+    raw = "timestamp,A\n" + "".join(
+        f"{(start + timedelta(hours=i)).isoformat()},{1 if i < 9000 else 20}\n"
+        for i in range(12000)
+    )
+    loc("#import").click()
+    loc("#file").set_input_files(
+        {"name": "large.csv", "mimeType": "text/csv", "buffer": raw.encode()}
+    )
+    loc("#submit").click()
+    expect(loc("#flagcount")).to_have_text("2995")
+    expect(loc("#events tbody tr")).to_have_count(50)
+    loc("#more").click()
+    expect(loc("#pageLabel")).to_have_text("51–100 of 2995")
+    loc("#events tbody button").first.click()
+    expect(loc("#events tbody tr").first).to_have_class("picked")
+    loc("#sort").select_option("new")
+    expect(loc("#pageLabel")).to_have_text("1–50 of 2995")
     assert not errors, errors
     browser.close()
     print("Chromium smoke passed")
